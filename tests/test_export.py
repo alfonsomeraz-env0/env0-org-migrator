@@ -8,6 +8,8 @@ would miss — the same constraints that let two bugs through an earlier version
 * ``GET /projects`` treats ``isArchived`` as an EQUALITY filter, not "include
   archived": omitted -> active + archived; ``"true"`` -> archived only;
   ``"false"`` -> active only.
+* Configuration-set variables are NOT embedded in the set; they are fetched via
+  ``GET /configuration?setId=`` and sensitive values are masked.
 
 Runnable with pytest (`python -m pytest`) or directly (`python tests/test_export.py`).
 """
@@ -23,6 +25,8 @@ ORG_ID = "org-1"
 PROJECT_ID = "proj-1"
 ARCHIVED_PROJECT_ID = "proj-archived"
 ENV_ID = "env-1"
+SET_ID = "set-1"
+TEMPLATE_ID = "bp-tmpl-1"
 
 MASK = "***************"  # env0 masks sensitive values with 15 asterisks
 
@@ -40,6 +44,12 @@ class FakeClient:
             return self._projects(params)
         if path == "environments":
             return self._environments(params)
+        if path == "blueprints":
+            return self._blueprints(params)
+        if path == "configuration-sets":
+            return self._configuration_sets(params)
+        if path.startswith("configuration-sets/assignments/"):
+            return self._assignments(path)
         if path == "configuration":
             return self._configuration(params)
         raise AssertionError(f"unexpected path {path}")
@@ -100,6 +110,52 @@ class FakeClient:
             }
         ]
 
+    def _blueprints(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        # env0 returns a bare array; VCS/credential material is by reference only.
+        return [
+            {
+                "id": TEMPLATE_ID,
+                "name": "vpc-template",
+                "type": "terraform",
+                "repository": "https://github.com/acme/iac.git",
+                "revision": "main",
+                "path": "vpc",
+                "creationScope": "ORGANIZATION",
+                "creationScopeId": ORG_ID,
+                "projectIds": [PROJECT_ID],
+                "tokenId": "tok-1",
+                "tokenName": "acme-github",
+                "sshKeys": [{"id": "ssh-1", "name": "deploy-key"}],
+                "githubInstallationId": 12345,
+            }
+        ]
+
+    def _configuration_sets(self, params: dict[str, Any]) -> list[dict[str, Any]]:
+        # Org-level sets in one call; the per-project scope has none here.
+        if params.get("scope") == "organization":
+            return [
+                {
+                    "id": SET_ID,
+                    "name": "common",
+                    "description": "shared vars",
+                    "creationScope": "organization",
+                    "creationScopeId": ORG_ID,
+                }
+            ]
+        return []
+
+    def _assignments(self, path: str) -> list[dict[str, Any]]:
+        # The org set is assigned to the project; other scopes have none.
+        if path == f"configuration-sets/assignments/project/{PROJECT_ID}":
+            return [
+                {
+                    "id": SET_ID,
+                    "assignmentScope": "project",
+                    "assignmentScopeId": PROJECT_ID,
+                }
+            ]
+        return []
+
     def _configuration(self, params: dict[str, Any]) -> list[dict[str, Any]]:
         org_var = {
             "id": "v-global",
@@ -134,6 +190,28 @@ class FakeClient:
                     "scopeId": ENV_ID,
                     "type": 0,
                     "value": MASK,  # masked by the API
+                    "isSensitive": True,
+                },
+            ]
+        if "setId" in params:
+            # setId short-circuits to only that set's SET-scope variables.
+            return [
+                {
+                    "id": "v-set-plain",
+                    "name": "LOG_LEVEL",
+                    "scope": "SET",
+                    "scopeId": SET_ID,
+                    "type": 0,
+                    "value": "info",
+                    "isSensitive": False,
+                },
+                {
+                    "id": "v-set-secret",
+                    "name": "NPM_TOKEN",
+                    "scope": "SET",
+                    "scopeId": SET_ID,
+                    "type": 0,
+                    "value": MASK,
                     "isSensitive": True,
                 },
             ]
@@ -207,6 +285,65 @@ def test_include_archived_returns_active_and_archived_projects() -> None:
     manifest = export_org(FakeClient(), ORG_ID, include_archived=True)
     names = sorted(p["name"] for p in manifest["projects"])
     assert names == ["Legacy", "Payments"]
+
+
+def test_templates_exported() -> None:
+    templates = _run()["templates"]
+    assert len(templates) == 1
+    assert templates[0]["name"] == "vpc-template"
+    assert templates[0]["type"] == "terraform"
+    assert templates[0]["projectIds"] == [PROJECT_ID]
+
+
+def test_template_references_captured_without_secrets() -> None:
+    refs = _run()["templates"][0]["references"]
+    assert refs["tokenId"] == "tok-1"
+    assert refs["githubInstallationId"] == 12345
+    assert refs["sshKeys"] == [{"id": "ssh-1", "name": "deploy-key"}]
+    # references carry ids/names only — never secret material.
+    assert set(refs) == {
+        "tokenId",
+        "tokenName",
+        "githubInstallationId",
+        "bitbucketClientKey",
+        "vcsConnectionId",
+        "sshKeys",
+    }
+
+
+def test_configuration_set_exported_with_variables() -> None:
+    sets = _run()["configurationSets"]
+    assert len(sets) == 1
+    cs = sets[0]
+    assert cs["name"] == "common"
+    names = sorted(v["name"] for v in cs["variables"])
+    assert names == ["LOG_LEVEL", "NPM_TOKEN"]
+    plain = next(v for v in cs["variables"] if v["name"] == "LOG_LEVEL")
+    assert plain["value"] == "info"
+
+
+def test_configuration_set_sensitive_var_redacted_and_indexed() -> None:
+    manifest = _run()
+    cs = manifest["configurationSets"][0]
+    secret = next(v for v in cs["variables"] if v["name"] == "NPM_TOKEN")
+    assert secret["isSensitive"] is True
+    assert secret["value"] is None
+    assert any(
+        s["name"] == "NPM_TOKEN" and s["scope"] == "CONFIGURATION_SET"
+        for s in manifest["secretsToReEnter"]
+    )
+
+
+def test_configuration_set_assignment_captured() -> None:
+    cs = _run()["configurationSets"][0]
+    assert cs["assignments"] == [{"scope": "project", "scopeId": PROJECT_ID}]
+
+
+def test_manifest_version_and_scope() -> None:
+    meta = _run()["meta"]
+    assert meta["manifestVersion"] == 2
+    assert "templates" in meta["scope"]
+    assert "configurationSets" in meta["scope"]
 
 
 if __name__ == "__main__":

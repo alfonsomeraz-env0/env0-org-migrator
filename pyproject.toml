@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "env0-org-migrator"
-version = "0.1.0"
-description = "Migrate resources between env0 organizations (v1: export projects, environments and their variables)."
+version = "0.2.0"
+description = "Migrate resources between env0 organizations (export: projects, environments, variables, templates, configuration sets)."
 readme = "README.md"
 requires-python = ">=3.9"
 dependencies = [

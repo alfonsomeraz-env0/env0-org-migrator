@@ -54,21 +54,21 @@ whole design and should be surfaced to customers verbatim.
 Verified against the env0 service source. "Endpoint" is the REST resource on
 `https://api.env0.com`. Priority is for the migration roadmap (§7).
 
-### Currently exported (v1)
+### Currently exported
 
 | Resource | Service | Endpoint | Tier |
 | --- | --- | --- | --- |
 | Projects (+ hierarchy) | project-service | `GET /projects` | Copyable |
 | Environments (parents) | environment-service | `GET /environments` | Copyable (re-deploy) |
 | Variables (org/project/env) | configuration-service | `GET /configuration` | Copyable / secret write-only |
+| Templates / Blueprints | blueprint-service | `GET /blueprints` | Copyable — remap VCS + credential refs |
+| Configuration sets + assignments | configuration-service | `GET /configuration-sets` (+ per-scope assignments) | Copyable — sensitive members re-entered |
 
 ### High priority (next)
 
 | Resource | Service | Endpoint | Tier |
 | --- | --- | --- | --- |
-| Templates / Blueprints | blueprint-service | `/blueprints`, `/blueprints/{id}/projects` | Copyable — remap VCS + credential IDs |
 | Cloud credentials | **configuration-service** | `/credentials` | Secret write-only |
-| Configuration sets + assignments | configuration-service | `/configuration-sets`, `/configuration-sets/assignments/{scope}/{scopeId}` | Copyable — sensitive members re-entered |
 | VCS connections | vcs-service | `/vcs/connections`, `/vcs/oauth/*` | Identity-bound — **blocker** for templates/modules |
 | Teams | team-service | `/teams`, `/teams/assignments` | Copyable — remap members |
 | Roles / custom roles + assignments | role-service | `/roles`, `/roles/assignments/*` | Copyable — remap subject IDs |
@@ -208,10 +208,11 @@ Each phase is shippable on its own and expands either export coverage or the
 `plan`/`apply` pipeline.
 
 1. **v1 — `export`** ✅ projects, environments, org/project/env variables.
-2. **Export coverage: templates + configuration sets.** Add blueprints (with
-   their project assignments) and configuration-set definitions + assignments to
-   the manifest. Record credential/VCS *references* (IDs + names) so plan can
-   remap them. Emit set-scoped (`scope: "SET"`) variables that v1 currently drops.
+2. **Export coverage: templates + configuration sets** ✅ Blueprints (with their
+   `projectIds` assignments and VCS/credential *references*) plus configuration-set
+   definitions, variables, and scope assignments are now in the manifest
+   (`manifestVersion: 2`). Follow-up: module-registry assignment targets, and
+   surfacing credential/VCS references as an explicit target-org prerequisite list.
 3. **`plan`.** Target-org diff (create / skip / manual), secrets checklist,
    Phase-0 prerequisite verification. Read-only. Introduce `manifestVersion` and
    the natural-key matching rules.

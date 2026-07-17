@@ -6,10 +6,11 @@ env0 has no built-in org-to-org migration, but nearly every org-scoped resource
 can be **read** from a source org and **recreated** in a target org through the
 public REST API. This tool does that.
 
-> **v1 scope — export only.** This first release reads a source org and writes a
-> portable manifest of its **projects**, **environments**, and their
-> **configuration variables**. Recreating them in a target org (`plan` / `apply`)
-> is the planned next step. See [Roadmap](#roadmap).
+> **Scope — export only (for now).** The tool reads a source org and writes a
+> portable manifest of its **projects**, **environments**, **configuration
+> variables**, **templates** (blueprints), and **configuration sets**. Recreating
+> them in a target org (`plan` / `apply`) is the planned next step. See
+> [Roadmap](#roadmap).
 
 ## What can and cannot be migrated
 
@@ -70,7 +71,7 @@ into `warnings` rather than aborting the whole export.
 
 ```jsonc
 {
-  "meta": { "sourceOrganization": { "id", "name" }, "apiUrl", "exportedAt", "scope": [...] },
+  "meta": { "manifestVersion", "sourceOrganization": { "id", "name" }, "apiUrl", "exportedAt", "scope": [...] },
   "organizationVariables": [ { "name", "scope": "GLOBAL", "value", "isSensitive", "type", ... } ],
   "projects":     [ { "id", "name", "hierarchy", "parentProjectId", "variables": [ ... ] } ],
   "environments": [ {
@@ -79,6 +80,10 @@ into `warnings` rather than aborting the whole export.
     "deployment": { "blueprintId", "blueprintName", "blueprintRepository", "blueprintRevision", "blueprintPath", "blueprintType" },
     "variables": [ ... ]
   } ],
+  "templates":    [ { "id", "name", "type", "repository", "revision", "path", "creationScope", "projectIds",
+                      "references": { "tokenId", "tokenName", "githubInstallationId", "bitbucketClientKey", "vcsConnectionId", "sshKeys" } } ],
+  "configurationSets": [ { "id", "name", "creationScope", "creationScopeId",
+                           "variables": [ ... ], "assignments": [ { "scope", "scopeId" } ] } ],
   "secretsToReEnter": [ { "scope", "scopeId", "scopeName", "name", "varType" } ],
   "warnings": [ ]
 }
@@ -94,11 +99,18 @@ Notes grounded in the env0 API:
 - Environments have no top-level `blueprintId` or `ttl`; re-deploy info comes from
   `latestDeploymentLog.blueprint*`, and lifespan from `lifespanEndAt` +
   `markedForAutoDestroy`.
+- Templates expose VCS/credential material only by *reference* (`tokenId`,
+  `sshKeys`, `githubInstallationId`, …) — no secret values are read. Those
+  references point at source-org resources that must be re-established in the
+  target org, so they're surfaced in `SUMMARY.md`.
+- Configuration sets are enumerated by creation scope (org + each project); each
+  set's variables and its scope `assignments` are captured. Sensitive set values
+  are masked like any other secret.
 
 ## Roadmap
 
-1. **`export`** — projects, environments, variables ✅ (this release)
-2. Extend export: templates/blueprints, configuration sets, credential *references* (metadata).
+1. **`export`** — projects, environments, variables ✅
+2. **`export` (extended)** — templates/blueprints, configuration sets, credential *references* ✅
 3. **`plan`** — diff a manifest against a target org (dry-run, no writes).
 4. **`apply`** — recreate in a target org in dependency order, prompting for
    secrets, then re-deploy environments. Idempotent via a persisted source→target id map.

@@ -1,5 +1,5 @@
-"""Export a source env0 organization's projects, environments and their
-configuration variables into a portable manifest.
+"""Export a source env0 organization into a portable manifest: projects,
+environments, configuration variables, templates, and configuration sets.
 
 Design notes (grounded in the env0 API behavior):
 
@@ -15,6 +15,12 @@ Design notes (grounded in the env0 API behavior):
 * Environments carry no top-level ``blueprintId`` and no ``ttl``. Re-deploy info
   lives on ``latestDeploymentLog.blueprint*``; lifespan is ``lifespanEndAt`` +
   ``markedForAutoDestroy``.
+* Templates (blueprints) expose VCS/credential material only by *reference*
+  (token / ssh-key / installation ids), never secret values. Those references
+  point at source-org resources and must be remapped in the target org.
+* Configuration sets are enumerated by creation scope (org, then one call per
+  project); each set's variables are fetched separately (via ``setId``) and its
+  assignments are queried per scope (there is no bulk endpoint) and deduped.
 """
 
 from __future__ import annotations
@@ -161,6 +167,194 @@ def _environment_out(env: dict[str, Any], variables: list[dict[str, Any]]) -> di
     }
 
 
+def _blueprint_out(raw: dict[str, Any]) -> dict[str, Any]:
+    """Normalize a template (blueprint).
+
+    No secret material is included: env0 exposes VCS/credential material only by
+    reference (token / ssh-key / installation ids), so we record those under
+    ``references`` for the operator to remap — they point at source-org resources
+    that must already exist in the target org.
+    """
+    return {
+        "id": raw.get("id"),
+        "name": raw.get("name"),
+        "description": raw.get("description"),
+        "type": raw.get("type"),
+        "repository": raw.get("repository"),
+        "revision": raw.get("revision"),
+        "path": raw.get("path"),
+        "fileName": raw.get("fileName"),
+        "helmChartName": raw.get("helmChartName"),
+        "isHelmRepository": raw.get("isHelmRepository"),
+        "terraformVersion": raw.get("terraformVersion"),
+        "opentofuVersion": raw.get("opentofuVersion"),
+        "terragruntVersion": raw.get("terragruntVersion"),
+        "terragruntTfBinary": raw.get("terragruntTfBinary"),
+        "pulumiVersion": raw.get("pulumiVersion"),
+        "ansibleVersion": raw.get("ansibleVersion"),
+        "isTerragruntRunAll": raw.get("isTerragruntRunAll"),
+        "retry": raw.get("retry"),
+        "runTestsOnPullRequest": raw.get("runTestsOnPullRequest"),
+        "tagPrefix": raw.get("tagPrefix"),
+        # Provider-type discriminators; these travel with the credential reference.
+        "isGitLab": raw.get("isGitLab"),
+        "isGitLabEnterprise": raw.get("isGitLabEnterprise"),
+        "isGitHubEnterprise": raw.get("isGitHubEnterprise"),
+        "isBitbucketServer": raw.get("isBitbucketServer"),
+        "isAzureDevOps": raw.get("isAzureDevOps"),
+        # Where the template lives, and which projects it is assigned to.
+        "creationScope": raw.get("creationScope"),
+        "creationScopeId": raw.get("creationScopeId"),
+        "projectIds": raw.get("projectIds"),
+        # References into source-org VCS/credentials. Never copyable — the
+        # connection/token/key must already exist in the target org; recorded so
+        # a future ``apply`` can remap them. No secret values are included.
+        "references": {
+            "tokenId": raw.get("tokenId"),
+            "tokenName": raw.get("tokenName"),
+            "githubInstallationId": raw.get("githubInstallationId"),
+            "bitbucketClientKey": raw.get("bitbucketClientKey"),
+            "vcsConnectionId": raw.get("vcsConnectionId"),
+            "sshKeys": raw.get("sshKeys"),
+        },
+    }
+
+
+def _export_blueprints(
+    client: Env0Client, org_id: str, guard: Callable[..., Any]
+) -> list[dict[str, Any]]:
+    """List every template in the org. ``GET /blueprints`` is a bare array with
+    no pagination (the server walks all pages) and returns both org-level and
+    project-scoped templates, each carrying its ``projectIds`` assignments."""
+    raw = guard(
+        "Failed to list templates",
+        lambda: client.get("blueprints", {"organizationId": org_id}) or [],
+        [],
+    )
+    return [_blueprint_out(bp) for bp in raw]
+
+
+def _set_out(
+    raw: dict[str, Any],
+    variables: list[dict[str, Any]],
+    assignments: list[dict[str, Any]],
+) -> dict[str, Any]:
+    return {
+        "id": raw.get("id"),
+        "name": raw.get("name"),
+        "description": raw.get("description"),
+        "creationScope": raw.get("creationScope"),
+        "creationScopeId": raw.get("creationScopeId"),
+        "variables": variables,
+        "assignments": assignments,
+    }
+
+
+def _fetch_set_assignments(
+    client: Env0Client,
+    org_id: str,
+    projects_out: list[dict[str, Any]],
+    templates_out: list[dict[str, Any]],
+    guard: Callable[..., Any],
+) -> dict[str, list[dict[str, Any]]]:
+    """Map each set id -> the copyable scopes it is assigned to.
+
+    env0 has no cross-org assignment listing, so we query
+    ``/configuration-sets/assignments/{scope}/{scopeId}`` for the org and for
+    each project and template. That endpoint also merges in higher-scope
+    assignments, so rows are deduped by (setId, scope, scopeId). ENVIRONMENT and
+    DEPLOYMENT assignments are written automatically at deploy time (ephemeral)
+    and are intentionally not enumerated.
+    """
+    targets: list[tuple[str, str]] = [("organization", org_id)]
+    targets += [("project", p["id"]) for p in projects_out if p.get("id")]
+    targets += [("template", t["id"]) for t in templates_out if t.get("id")]
+
+    assignments: dict[str, list[dict[str, Any]]] = {}
+    seen: set[tuple[Any, Any, Any]] = set()
+    for scope, scope_id in targets:
+        rows = guard(
+            f"Failed to read configuration-set assignments for {scope} {scope_id}",
+            lambda scope=scope, scope_id=scope_id: client.get(
+                f"configuration-sets/assignments/{scope}/{scope_id}"
+            )
+            or [],
+            [],
+        )
+        for row in rows:
+            set_id = row.get("id")
+            a_scope = row.get("assignmentScope")
+            a_scope_id = row.get("assignmentScopeId")
+            key = (set_id, a_scope, a_scope_id)
+            # Skip the canonical/creation row (assignmentScopeId "ROOT") and dups.
+            if not set_id or not a_scope or a_scope_id == "ROOT" or key in seen:
+                continue
+            seen.add(key)
+            assignments.setdefault(set_id, []).append(
+                {"scope": a_scope, "scopeId": a_scope_id}
+            )
+    return assignments
+
+
+def _export_configuration_sets(
+    client: Env0Client,
+    org_id: str,
+    projects_out: list[dict[str, Any]],
+    templates_out: list[dict[str, Any]],
+    guard: Callable[..., Any],
+) -> list[dict[str, Any]]:
+    """Export configuration-set definitions, their variables, and assignments.
+
+    Sets are enumerated by *creation* scope: org-level in one call, then one call
+    per project (there is no single "all sets" endpoint). A set's variables are
+    not embedded in the set object, so they are fetched separately as SET-scoped
+    variables via ``GET /configuration?setId=``.
+    """
+    sets_raw: dict[str, dict[str, Any]] = {}
+
+    org_sets = guard(
+        "Failed to list organization configuration sets",
+        lambda: client.get(
+            "configuration-sets", {"scope": "organization", "scopeId": org_id}
+        )
+        or [],
+        [],
+    )
+    for cs in org_sets:
+        if cs.get("id"):
+            sets_raw.setdefault(cs["id"], cs)
+
+    for project in projects_out:
+        project_id = project.get("id")
+        if not project_id:
+            continue
+        project_sets = guard(
+            f"Failed to list configuration sets for project {project_id}",
+            lambda pid=project_id: client.get(
+                "configuration-sets", {"scope": "project", "scopeId": pid}
+            )
+            or [],
+            [],
+        )
+        for cs in project_sets:
+            if cs.get("id"):
+                sets_raw.setdefault(cs["id"], cs)
+
+    assignments = _fetch_set_assignments(
+        client, org_id, projects_out, templates_out, guard
+    )
+
+    out: list[dict[str, Any]] = []
+    for set_id, cs in sets_raw.items():
+        variables = guard(
+            f"Failed to read variables for configuration set {set_id}",
+            lambda sid=set_id: _fetch_scope_vars(client, org_id, "SET", sid, "setId"),
+            [],
+        )
+        out.append(_set_out(cs, variables, assignments.get(set_id, [])))
+    return out
+
+
 def export_org(
     client: Env0Client,
     org_id: str,
@@ -238,22 +432,42 @@ def export_org(
         )
         environments_out.append(_environment_out(env, variables))
 
+    templates_out = _export_blueprints(client, org_id, guarded)
+    configuration_sets_out = _export_configuration_sets(
+        client, org_id, projects_out, templates_out, guarded
+    )
+
     org_name = organization.get("name") if isinstance(organization, dict) else None
-    secrets = _collect_secrets(org_name, organization_variables, projects_out, environments_out)
+    secrets = _collect_secrets(
+        org_name,
+        organization_variables,
+        projects_out,
+        environments_out,
+        configuration_sets_out,
+    )
 
     return {
         "meta": {
             "tool": "env0-org-migrator",
             "version": __version__,
+            "manifestVersion": 2,
             "exportedAt": datetime.now(timezone.utc).isoformat(),
             "apiUrl": client.base_url,
             "sourceOrganization": {"id": org_id, "name": org_name},
-            "scope": ["projects", "environments", "variables"],
+            "scope": [
+                "projects",
+                "environments",
+                "variables",
+                "templates",
+                "configurationSets",
+            ],
             "includeArchived": include_archived,
         },
         "organizationVariables": organization_variables,
         "projects": projects_out,
         "environments": environments_out,
+        "templates": templates_out,
+        "configurationSets": configuration_sets_out,
         "secretsToReEnter": secrets,
         "warnings": warnings,
     }
@@ -264,6 +478,7 @@ def _collect_secrets(
     org_vars: list[dict[str, Any]],
     projects_out: list[dict[str, Any]],
     environments_out: list[dict[str, Any]],
+    configuration_sets_out: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
     secrets: list[dict[str, Any]] = []
 
@@ -285,6 +500,8 @@ def _collect_secrets(
         add("PROJECT", project["id"], project["name"], project["variables"])
     for env in environments_out:
         add("ENVIRONMENT", env["id"], env["name"], env["variables"])
+    for config_set in configuration_sets_out:
+        add("CONFIGURATION_SET", config_set["id"], config_set["name"], config_set["variables"])
     return secrets
 
 
@@ -293,12 +510,15 @@ def render_summary(manifest: dict[str, Any]) -> str:
     meta = manifest["meta"]
     projects = manifest["projects"]
     environments = manifest["environments"]
+    templates = manifest.get("templates", [])
+    configuration_sets = manifest.get("configurationSets", [])
     secrets = manifest["secretsToReEnter"]
     warnings = manifest["warnings"]
 
     project_var_count = sum(len(p["variables"]) for p in projects)
     env_var_count = sum(len(e["variables"]) for e in environments)
     org_var_count = len(manifest["organizationVariables"])
+    set_var_count = sum(len(s["variables"]) for s in configuration_sets)
 
     lines: list[str] = []
     lines.append(f"# env0 org export — {meta['sourceOrganization'].get('name') or meta['sourceOrganization']['id']}")
@@ -312,6 +532,10 @@ def render_summary(manifest: dict[str, Any]) -> str:
     lines.append("")
     lines.append(f"- Projects: **{len(projects)}**")
     lines.append(f"- Environments: **{len(environments)}**")
+    lines.append(f"- Templates: **{len(templates)}**")
+    lines.append(
+        f"- Configuration sets: **{len(configuration_sets)}** ({set_var_count} variables)"
+    )
     lines.append(
         f"- Variables: **{org_var_count + project_var_count + env_var_count}** "
         f"(org {org_var_count}, project {project_var_count}, environment {env_var_count})"
@@ -332,6 +556,24 @@ def render_summary(manifest: dict[str, Any]) -> str:
                 f"| {secret['scope']} | {secret['scopeName'] or ''} "
                 f"| `{secret['name']}` | {secret['varType']} |"
             )
+        lines.append("")
+
+    references = [
+        (t.get("name"), [k for k, v in (t.get("references") or {}).items() if v])
+        for t in templates
+    ]
+    references = [(name, used) for name, used in references if used]
+    if references:
+        lines.append("## Templates — VCS/credential references to re-establish")
+        lines.append("")
+        lines.append("These templates reference source-org VCS connections, tokens, or SSH")
+        lines.append("keys. The referenced resource cannot be copied; it must already exist in")
+        lines.append("the target org and be re-mapped when the template is recreated:")
+        lines.append("")
+        lines.append("| Template | References |")
+        lines.append("| --- | --- |")
+        for name, used in references:
+            lines.append(f"| {name or ''} | {', '.join(used)} |")
         lines.append("")
 
     if warnings:
