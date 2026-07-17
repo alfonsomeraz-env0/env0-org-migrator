@@ -98,8 +98,11 @@ Notes grounded in the env0 API:
 ## Roadmap
 
 1. **`export`** — projects, environments, variables ✅ (this release)
-2. Extend export: configuration sets, credential *references* (metadata), templates, teams/roles.
+2. Extend export: templates/blueprints, configuration sets, credential *references* (metadata).
 3. **`plan`** — diff a manifest against a target org (dry-run, no writes).
 4. **`apply`** — recreate in a target org in dependency order, prompting for
    secrets, then re-deploy environments. Idempotent via a persisted source→target id map.
-# env0-org-migrator
+
+See **[docs/DESIGN.md](docs/DESIGN.md)** for the full architecture: the three
+migratability tiers, the complete org-resource inventory, dependency ordering,
+the `plan`/`apply` state model, and the phased build-out plan.

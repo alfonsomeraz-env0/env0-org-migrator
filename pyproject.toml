@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "env0-org-migrator"
+version = "0.1.0"
+description = "Migrate resources between env0 organizations (v1: export projects, environments and their variables)."
+readme = "README.md"
+requires-python = ">=3.9"
+dependencies = [
+    "requests>=2.31",
+]
+
+[project.scripts]
+env0-migrate = "env0_migrator.cli:main"
+
+[tool.setuptools]
+packages = ["env0_migrator"]
